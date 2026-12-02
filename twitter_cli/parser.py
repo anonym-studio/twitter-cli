@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from typing import Any, Callable, Dict, List, Optional, Tuple  # noqa: F401
 
-from .models import Author, Metrics, Tweet, TweetMedia, UserProfile
+from .models import Author, Metrics, Trend, Tweet, TweetMedia, UserProfile
 
 logger = logging.getLogger(__name__)
 
@@ -754,3 +754,46 @@ def parse_timeline_response(data, get_instructions):
                         tweets.append(tweet)
 
     return tweets, next_cursor
+
+
+# ── Trends (REST v1.1 trends/place.json) ─────────────────────────────────
+
+
+def parse_trends_response(data):
+    # type: (Any) -> List[Trend]
+    """Parse a ``trends/place.json`` response into Trend objects.
+
+    The endpoint returns a JSON list whose first element holds a ``trends``
+    list.  Each raw trend carries ``name``, ``url``, ``query``,
+    ``tweet_volume`` (int or null) and ``promoted_content`` (object or null).
+    Entries without a name are skipped; ranks are assigned in response order.
+    """
+    payload = data
+    if isinstance(payload, list):
+        payload = payload[0] if payload else {}
+    if not isinstance(payload, dict):
+        return []
+
+    raw_trends = payload.get("trends")
+    if not isinstance(raw_trends, list):
+        return []
+
+    trends = []  # type: List[Trend]
+    for raw in raw_trends:
+        if not isinstance(raw, dict):
+            continue
+        name = raw.get("name")
+        if not name:
+            continue
+        volume = raw.get("tweet_volume")
+        trends.append(
+            Trend(
+                name=str(name),
+                url=str(raw.get("url") or ""),
+                query=str(raw.get("query") or ""),
+                tweet_volume=_parse_int(volume, 0) if volume is not None else None,
+                rank=len(trends) + 1,
+                is_promoted=raw.get("promoted_content") is not None,
+            )
+        )
+    return trends

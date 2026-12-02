@@ -39,6 +39,7 @@ from .constants import (
     sync_chrome_version,
 )
 from .exceptions import (
+    InvalidInputError,
     MediaUploadError,
     NotFoundError,
     TwitterAPIError,
@@ -57,6 +58,7 @@ from .parser import (
     _deep_get,
     _parse_int,
     parse_timeline_response,
+    parse_trends_response,
     parse_tweet_result,
     parse_user_result,
 )
@@ -65,7 +67,7 @@ from .text import CREATE_NOTE_TWEET_OPERATION, tweet_create_route
 if TYPE_CHECKING:
     from typing import Dict, List, Optional, Set, Tuple  # noqa: F401
 
-    from .models import Tweet  # noqa: F401
+    from .models import Trend, Tweet  # noqa: F401
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +79,28 @@ TimelineInstructionGetter = Callable[[Any], Any]
 # Hard safety ceiling to prevent runaway fetches; explicit --max on user lists
 # is honoured up to here (issue #50).
 _ABSOLUTE_MAX_COUNT = 10000
+
+# ── Trends (REST v1.1) ───────────────────────────────────────────────────
+# The GraphQL ExplorePage operation ignores WOEID, so trends are fetched
+# from the legacy REST endpoints, which still honour place selection.
+TRENDS_PLACE_URL = "https://x.com/i/api/1.1/trends/place.json"
+TRENDS_AVAILABLE_URL = "https://x.com/i/api/1.1/trends/available.json"
+DEFAULT_TREND_WOEID = 23424856  # Japan
+_TREND_PLACES_TTL = 7 * 24 * 3600  # places change rarely; cache for a week
+
+# Japanese place names accepted by resolve_trend_woeid, mapped to the
+# canonical English name used by trends/available.json.
+_TREND_LOCATION_ALIASES = {
+    "日本": "japan",
+    "日本国": "japan",
+    "東京": "tokyo",
+    "東京都": "tokyo",
+    "大阪": "osaka",
+    "大阪府": "osaka",
+    "全世界": "worldwide",
+    "世界": "worldwide",
+    "world": "worldwide",
+}
 
 
 # ── Session management ───────────────────────────────────────────────────
@@ -639,6 +663,121 @@ class TwitterClient:
         )
         instructions = _deep_get(data, "data", "timeline", "timeline", "instructions")
         return _normalize_explore_items(instructions, count=count)
+
+    def fetch_trends(self, woeid=DEFAULT_TREND_WOEID, count=20):
+        # type: (int, int) -> List[Trend]
+        """Fetch trending topics for a place (WOEID) via trends/place.json.
+
+        Unlike the GraphQL ExplorePage operation, the REST v1.1 endpoint
+        honours the requested place, so regional trend lists (e.g. Japan)
+        are returned as shown in the Explore UI.
+        """
+        if count <= 0:
+            return []
+        count = min(count, self._max_count)
+        url = "%s?id=%d" % (TRENDS_PLACE_URL, int(woeid))
+        data = self._api_get(url)
+        return parse_trends_response(data)[:count]
+
+    def fetch_trend_places(self, use_cache=True):
+        # type: (bool) -> List[Dict[str, Any]]
+        """Fetch the trend place list (name -> WOEID) from trends/available.json.
+
+        The list is cached on disk for a week (see _TREND_PLACES_TTL).
+        Each entry is normalized to name / woeid / country / place_type.
+        """
+        if use_cache:
+            cached = self._load_trend_places_cache()
+            if cached:
+                return cached
+
+        data = self._api_get(TRENDS_AVAILABLE_URL)
+        places = []  # type: List[Dict[str, Any]]
+        if isinstance(data, list):
+            for raw in data:
+                if not isinstance(raw, dict):
+                    continue
+                try:
+                    woeid = int(raw.get("woeid"))
+                except (TypeError, ValueError):
+                    continue
+                places.append(
+                    {
+                        "name": str(raw.get("name") or ""),
+                        "woeid": woeid,
+                        "country": str(raw.get("country") or ""),
+                        "country_code": str(raw.get("countryCode") or ""),
+                        "place_type": str(_deep_get(raw, "placeType", "name") or ""),
+                    }
+                )
+        if places:
+            self._save_trend_places_cache(places)
+        return places
+
+    def resolve_trend_woeid(self, location):
+        # type: (str) -> int
+        """Resolve a place name to a WOEID using trends/available.json.
+
+        Matching is case-insensitive on the English place name; a small set
+        of Japanese aliases (日本, 東京, 大阪, 全世界, ...) is also accepted.
+        Country-level entries win over towns sharing the same name.
+        """
+        key = (location or "").strip().lower()
+        if not key:
+            raise InvalidInputError("Trends location must not be empty")
+        canonical = _TREND_LOCATION_ALIASES.get(key, key)
+
+        matches = [
+            place
+            for place in self.fetch_trend_places()
+            if str(place.get("name") or "").lower() == canonical
+        ]
+        if not matches:
+            raise InvalidInputError(
+                "Unknown trends location: %s (use --woeid to specify a place ID)" % location
+            )
+        for place in matches:
+            if place.get("place_type") == "Country":
+                return int(place["woeid"])
+        return int(matches[0]["woeid"])
+
+    @staticmethod
+    def _trend_places_cache_path():
+        # type: () -> str
+        """Return path for the trend places cache file."""
+        home = os.path.expanduser("~")
+        return os.path.join(home, ".twitter-cli", "trend_places.json")
+
+    def _load_trend_places_cache(self):
+        # type: () -> Optional[List[Dict[str, Any]]]
+        """Load cached trend places; return None when missing or stale."""
+        try:
+            cache_path = self._trend_places_cache_path()
+            if not os.path.exists(cache_path):
+                return None
+            with open(cache_path, "r", encoding="utf-8") as f:
+                cache = json.load(f)
+            if time.time() - cache.get("created_at", 0) > _TREND_PLACES_TTL:
+                return None
+            places = cache.get("places")
+            if isinstance(places, list) and places:
+                return places
+            return None
+        except Exception:
+            return None
+
+    def _save_trend_places_cache(self, places):
+        # type: (List[Dict[str, Any]]) -> None
+        """Persist trend places with owner-only permissions (best effort)."""
+        try:
+            cache_path = Path(self._trend_places_cache_path())
+            cache_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            _tighten_dir(cache_path.parent)
+            payload = {"created_at": time.time(), "places": places}
+            with _open_owner_only(cache_path) as f:
+                f.write(json.dumps(payload, ensure_ascii=False))
+        except OSError as exc:
+            logger.debug("Failed to write trend places cache: %s", exc)
 
     def fetch_tweet_detail(self, tweet_id, count=20, cursor=None, return_cursor=False):
         # type: (str, int, Optional[str], bool) -> Any
