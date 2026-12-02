@@ -14,6 +14,7 @@ Read commands:
     twitter tweet <id>                # tweet detail + replies
     twitter article <id>              # Twitter Article as Markdown
     twitter list <id>                 # list timeline
+    twitter trends                    # trending topics (default: Japan)
     twitter followers <handle>        # followers list
     twitter following <handle>        # following list
     twitter whoami                    # current user profile
@@ -54,10 +55,11 @@ from .auth import get_cookies, load_from_env
 from .cache import resolve_cached_tweet, save_tweet_cache
 from .exceptions import InvalidInputError, TwitterError
 try:
-    from .client import TwitterClient, _url_fetch
+    from .client import DEFAULT_TREND_WOEID, TwitterClient, _url_fetch
 except ImportError:  # pragma: no cover - allows `twitter doctor` to run when runtime deps are missing
     TwitterClient = None  # type: ignore[assignment,misc]
     _url_fetch = None  # type: ignore[assignment]
+    DEFAULT_TREND_WOEID = 23424856  # Japan; keep in sync with client.py
 from .config import _resolve_config_path, load_config
 from .filter import filter_tweets
 from .formatter import (
@@ -71,7 +73,7 @@ from .formatter import (
     set_time_style,
 )
 from .graphql import FALLBACK_QUERY_IDS, _QID_CACHE_TTL, _qid_cache_path, refresh_query_ids
-from .models import Tweet, UserProfile
+from .models import Trend, Tweet, UserProfile
 from .output import (
     default_structured_format,
     emit_error,
@@ -83,6 +85,7 @@ from .output import (
     use_rich_output,
 )
 from .serialization import (
+    trends_to_data,
     tweet_to_dict,
     tweets_from_json,
     tweets_to_data,
@@ -94,6 +97,7 @@ from .serialization import (
 
 ConfigDict = Dict[str, Any]
 TweetList = List[Tweet]
+TrendList = List[Trend]
 FetchTweets = Callable[[int], TweetList]
 OptionalPath = Optional[str]
 StructuredMode = Optional[str]
@@ -389,6 +393,28 @@ def _print_news_table(stories, title="News stories"):
             str(story.get("title", "")),
             str(story.get("context", "") or story.get("category", "") or ""),
             f"{count:,}" if isinstance(count, int) and count > 0 else "",
+        )
+    console.print(table)
+    console.print()
+
+
+def _print_trends_table(trends, title="Trending topics"):
+    # type: (TrendList, str) -> None
+    """Print trending topics in a compact table."""
+    table = Table(title=title, show_lines=False)
+    table.add_column("#", justify="right", style="dim", width=4)
+    table.add_column("Trend", style="bold", overflow="fold")
+    table.add_column("Posts", justify="right")
+
+    for trend in trends:
+        name = trend.name
+        if trend.is_promoted:
+            name += " · Promoted"
+        volume = trend.tweet_volume
+        table.add_row(
+            str(trend.rank),
+            name,
+            f"{volume:,}" if isinstance(volume, int) and volume > 0 else "",
         )
     console.print(table)
     console.print()
@@ -1696,6 +1722,66 @@ def news(max_count, as_json, as_yaml):
             return
 
         _print_news_table(stories, title="🗞️ Explore News — %d stories" % len(stories))
+
+    _run_guarded(_run)
+
+
+@cli.command(name="trends")
+@click.option(
+    "--woeid",
+    type=int,
+    default=None,
+    help="Where On Earth ID of the place (default: 23424856 = Japan).",
+)
+@click.option(
+    "--location",
+    "location",
+    default=None,
+    help="Place name to resolve to a WOEID (e.g. Tokyo, Japan, 東京). "
+    "Takes precedence over --woeid.",
+)
+@click.option(
+    "--max",
+    "-n",
+    "max_count",
+    type=click.IntRange(min=1),
+    default=20,
+    show_default=True,
+    help="Max trends to return.",
+)
+@structured_output_options
+def trends(woeid, location, max_count, as_json, as_yaml):
+    # type: (Optional[int], Optional[str], int, bool, bool) -> None
+    """Fetch trending topics for a place.
+
+    Defaults to Japan (WOEID 23424856). Use --location to pick a place by
+    name (English or Japanese, e.g. --location Tokyo / --location 東京) or
+    --woeid for an exact Where On Earth ID (1 = worldwide).
+    """
+    config = load_config()
+
+    def _run():
+        rich_output = use_rich_output(as_json=as_json, as_yaml=as_yaml)
+        client = _get_client(config, quiet=not rich_output)
+
+        if location:
+            resolved_woeid = client.resolve_trend_woeid(location)
+            label = location
+        elif woeid is not None:
+            resolved_woeid = woeid
+            label = "WOEID %d" % woeid
+        else:
+            resolved_woeid = DEFAULT_TREND_WOEID
+            label = "Japan"
+
+        if rich_output:
+            console.print("🔥 Fetching trends for %s...\n" % label)
+        results = client.fetch_trends(woeid=resolved_woeid, count=max_count)
+
+        if emit_structured(trends_to_data(results), as_json=as_json, as_yaml=as_yaml):
+            return
+
+        _print_trends_table(results, title="🔥 Trends — %s (%d)" % (label, len(results)))
 
     _run_guarded(_run)
 

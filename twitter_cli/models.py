@@ -1,7 +1,7 @@
 """Data models for twitter-cli.
 
-Defines Tweet, Author, Metrics, TweetMedia, BookmarkFolder, and UserProfile
-as simple dataclasses.
+Defines Tweet, Author, Metrics, TweetMedia, BookmarkFolder, UserProfile,
+and Trend as simple dataclasses.
 """
 
 from __future__ import annotations
@@ -76,6 +76,16 @@ class Tweet:
 class BookmarkFolder:
     id: str
     name: str
+
+
+@dataclass
+class Trend:
+    name: str
+    url: str = ""
+    query: str = ""
+    tweet_volume: Optional[int] = None
+    rank: int = 0
+    is_promoted: bool = False
 
 
 @dataclass

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any, Dict, Iterable, List, Optional
 
-from .models import Author, BookmarkFolder, Metrics, Tweet, TweetMedia, UserProfile
+from .models import Author, BookmarkFolder, Metrics, Trend, Tweet, TweetMedia, UserProfile
 from .timeutil import format_iso8601, format_local_time
 
 
@@ -236,6 +236,23 @@ def bookmark_folder_to_dict(folder: BookmarkFolder) -> Dict[str, Any]:
 def bookmark_folders_to_data(folders: Iterable[BookmarkFolder]) -> List[Dict[str, Any]]:
     """Serialize BookmarkFolder objects to Python dicts."""
     return [bookmark_folder_to_dict(f) for f in folders]
+
+
+def trend_to_dict(trend: Trend) -> Dict[str, Any]:
+    """Convert a Trend dataclass into a JSON-safe dict."""
+    return {
+        "rank": trend.rank,
+        "name": trend.name,
+        "url": trend.url,
+        "query": trend.query,
+        "tweetVolume": trend.tweet_volume,
+        "isPromoted": trend.is_promoted,
+    }
+
+
+def trends_to_data(trends: Iterable[Trend]) -> List[Dict[str, Any]]:
+    """Serialize Trend objects to Python dicts."""
+    return [trend_to_dict(t) for t in trends]
 
 
 def user_profile_to_dict(user: UserProfile) -> Dict[str, Any]:
