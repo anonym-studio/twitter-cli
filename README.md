@@ -290,6 +290,12 @@ Cookie の読み込み後、CLI は軽量な検証を行います。アカウン
 
 - `TWITTER_LOCKOUT_COOLDOWN_SECONDS` — アカウントの一時ロック（エラーコード 326）を検知した際に記録されるロックアウトのクールダウン秒数です（デフォルト 21600 = 6時間）。クールダウン中は API 呼び出しをローカルで拒否し、成功した応答でマーカー（`~/.twitter-cli/lockout.json`）は自動的に消去されます
 
+- `TWITTER_USER_AGENT` — Cookie を発行したブラウザの UA をそのまま指定するペルソナ指定です。指定すると User-Agent、sec-ch-ua（バージョン・プラットフォーム・アーキテクチャ）がそのブラウザに合わせて生成され、TLS 偽装ターゲットも最も近い Chrome バージョンが選ばれます。未指定時はホスト OS と最新ターゲットから生成されます
+
+- `TWITTER_IMPERSONATE` — curl_cffi の偽装ターゲットを明示指定します（例: `chrome136`）。UA のバージョンより優先されます
+
+- `TWITTER_ACCEPT_LANGUAGE` — Accept-Language ヘッダとクライアント言語をそのまま指定します（例: `ja,en-US;q=0.9,en;q=0.8`）
+
 ## プロキシサポート
 
 `TWITTER_PROXY` を設定すると、全てのリクエストがプロキシ経由になります。
