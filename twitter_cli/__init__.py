@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from .client import TwitterClient
     from .config import load_config
     from .exceptions import (
+        AccountLockedError,
         AuthenticationError,
         InvalidInputError,
         MediaUploadError,
@@ -59,6 +60,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "Trend": (".models", "Trend"),
     "UserProfile": (".models", "UserProfile"),
     "TwitterError": (".exceptions", "TwitterError"),
+    "AccountLockedError": (".exceptions", "AccountLockedError"),
     "AuthenticationError": (".exceptions", "AuthenticationError"),
     "InvalidInputError": (".exceptions", "InvalidInputError"),
     "MediaUploadError": (".exceptions", "MediaUploadError"),

@@ -39,6 +39,7 @@ from .constants import (
     sync_chrome_version,
 )
 from .exceptions import (
+    AccountLockedError,
     InvalidInputError,
     MediaUploadError,
     NotFoundError,
@@ -159,6 +160,95 @@ def _url_fetch(url, headers=None):
     resp = session.get(url, headers=headers or {}, timeout=30)
     resp.raise_for_status()
     return resp.text
+
+
+# ── Account lockout circuit breaker ─────────────────────────────────────
+# When X reports the account as temporarily locked (error code 326), the
+# lockout is recorded on disk and subsequent API calls are refused locally
+# until the cooldown expires, instead of continuing to hit the API with a
+# locked account. A successful API response clears the marker.
+
+_LOCKOUT_DEFAULT_COOLDOWN_SECONDS = 6 * 3600
+
+
+def _lockout_path():
+    # type: () -> str
+    """Return path for the lockout marker file."""
+    return os.path.join(os.path.expanduser("~"), ".twitter-cli", "lockout.json")
+
+
+def _lockout_cooldown_seconds():
+    # type: () -> int
+    """Cooldown after a lockout, from TWITTER_LOCKOUT_COOLDOWN_SECONDS."""
+    raw = os.environ.get("TWITTER_LOCKOUT_COOLDOWN_SECONDS", "")
+    try:
+        return max(int(raw), 0)
+    except (TypeError, ValueError):
+        return _LOCKOUT_DEFAULT_COOLDOWN_SECONDS
+
+
+def _check_lockout():
+    # type: () -> None
+    """Raise AccountLockedError while a recorded lockout is still cooling down."""
+    try:
+        with open(_lockout_path(), "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return
+    if not isinstance(data, dict):
+        return
+    locked_at = data.get("locked_at", 0)
+    cooldown = data.get("cooldown_seconds")
+    if cooldown is None:
+        cooldown = _lockout_cooldown_seconds()
+    remaining = locked_at + cooldown - time.time()
+    if remaining > 0:
+        raise AccountLockedError(
+            "Account lockout in effect (recorded %s, %.0f minutes remaining). "
+            "Refusing to call the X API until the cooldown expires; unlock the "
+            "account in a browser and delete %s to resume sooner."
+            % (data.get("reason", "account locked"), remaining / 60.0, _lockout_path())
+        )
+
+
+def _record_lockout(reason):
+    # type: (str) -> None
+    """Persist a lockout marker with the current time and cooldown."""
+    try:
+        path = _lockout_path()
+        cache_dir = os.path.dirname(path)
+        os.makedirs(cache_dir, mode=0o700, exist_ok=True)
+        _tighten_dir(Path(cache_dir))
+        payload = {
+            "locked_at": time.time(),
+            "cooldown_seconds": _lockout_cooldown_seconds(),
+            "reason": reason[:300],
+        }
+        with _open_owner_only(Path(path)) as f:
+            json.dump(payload, f)
+        logger.warning("Recorded account lockout: %s", reason[:200])
+    except Exception as exc:
+        logger.debug("Failed to record lockout: %s", exc)
+
+
+def _clear_lockout():
+    # type: () -> None
+    """Remove the lockout marker after a successful API response."""
+    try:
+        os.remove(_lockout_path())
+    except OSError:
+        pass
+
+
+def _looks_like_lockout(text):
+    # type: (str) -> bool
+    """Heuristic: does an error body report a temporary account lock (326)?"""
+    if not text:
+        return False
+    lowered = text.lower()
+    if "temporarily locked" in lowered or "account is locked" in lowered:
+        return True
+    return "326" in text and "code" in lowered
 
 
 def _is_stale_query_error(exc):
@@ -1574,6 +1664,7 @@ class TwitterClient:
         Uses curl_cffi for Chrome TLS/JA3/HTTP2 fingerprint impersonation.
         Handles both GET and POST. Retries on HTTP 429 and JSON error code 88.
         """
+        _check_lockout()
         headers = self._build_headers(url=url, method=method)
         session = _get_cffi_session()
         json_body = body  # curl_cffi handles JSON serialization
@@ -1597,11 +1688,18 @@ class TwitterClient:
                     time.sleep(wait)
                     continue
                 if status_code >= 400:
+                    if status_code == 403 and _looks_like_lockout(response.text):
+                        _record_lockout(response.text[:300])
+                        raise AccountLockedError(
+                            "Account is temporarily locked by X (HTTP 403). "
+                            "Unlock it in a browser; API calls are paused for "
+                            "the lockout cooldown."
+                        )
                     message = "Twitter API error %d: %s" % (status_code, response.text[:500])
                     raise TwitterAPIError(status_code, message)
 
                 payload = response.text
-            except TwitterAPIError:
+            except (TwitterAPIError, AccountLockedError):
                 raise
             except Exception as exc:
                 raise TwitterAPIError(0, "Twitter API network error: %s" % exc)
@@ -1623,6 +1721,13 @@ class TwitterClient:
                     )
                     time.sleep(wait)
                     continue
+                # Code 326 = account temporarily locked. Record the lockout
+                # so later invocations stop locally instead of retrying.
+                if err_code == 326:
+                    _record_lockout(err_msg)
+                    raise AccountLockedError(
+                        "Account is temporarily locked by X (code 326): %s" % err_msg
+                    )
                 # Write operation rate limits (retweet/like/bookmark limits)
                 # Code 348 = "retweet limit", 327 = "already retweeted"
                 # Provide user-friendly message
@@ -1643,6 +1748,7 @@ class TwitterClient:
                                 inner_msg = inner_errors[0].get("message", "Unknown error")
                                 raise TwitterAPIError(0, "Twitter API: %s" % inner_msg)
 
+            _clear_lockout()
             return parsed
 
         # Should not be reached, but just in case
@@ -1796,9 +1902,9 @@ class TwitterClient:
         except Exception as exc:
             logger.warning(
                 "Failed to init ClientTransaction: %s — x-client-transaction-id is "
-                "UNAVAILABLE. Write requests will be REFUSED (unsigned POSTs risk "
-                "account flags/suspension). Run `twitter doctor` to diagnose, or set "
-                "TWITTER_ALLOW_UNSIGNED=1 to override at your own risk.",
+                "UNAVAILABLE. GraphQL reads and all writes will be REFUSED (unsigned "
+                "requests risk account flags/suspension). Run `twitter doctor` to "
+                "diagnose, or set TWITTER_ALLOW_UNSIGNED=1 to override at your own risk.",
                 exc,
             )
 
@@ -1854,6 +1960,23 @@ class TwitterClient:
                 "(ClientTransaction failed to init). X treats unsigned POST requests as "
                 "automation and can flag or suspend the account. Fix the ClientTransaction "
                 "bootstrap, or set TWITTER_ALLOW_UNSIGNED=1 to override at your own risk."
+            )
+            if os.environ.get("TWITTER_ALLOW_UNSIGNED") == "1":
+                logger.warning("%s [overridden by TWITTER_ALLOW_UNSIGNED=1]", msg)
+            else:
+                logger.error("%s", msg)
+                raise TwitterAPIError(0, msg)
+        elif "/graphql/" in url:
+            # GraphQL reads are gated on the same header in practice: an
+            # unsigned GraphQL request is a strong automation signal, and
+            # continuing a batch without it exposes the account for no gain.
+            # Fail closed like writes. REST v1.1 endpoints (e.g. trends) do
+            # not use this header and are not affected.
+            msg = (
+                "REFUSING unsigned read: x-client-transaction-id is not available "
+                "(ClientTransaction failed to init). Unsigned GraphQL requests are "
+                "a strong automation signal. Fix the ClientTransaction bootstrap, "
+                "or set TWITTER_ALLOW_UNSIGNED=1 to override at your own risk."
             )
             if os.environ.get("TWITTER_ALLOW_UNSIGNED") == "1":
                 logger.warning("%s [overridden by TWITTER_ALLOW_UNSIGNED=1]", msg)

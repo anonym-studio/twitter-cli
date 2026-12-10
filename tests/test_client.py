@@ -280,7 +280,8 @@ class TestBuildHeaders:
         client._max_retries = 3
         client._retry_base_delay = 5.0
         client._max_count = 200
-        client._client_transaction = None
+        client._client_transaction = MagicMock()
+        client._client_transaction.generate_transaction_id.return_value = "tid-test"
         client._ct_init_attempted = True
 
         headers = client._build_headers("https://x.com/i/api/graphql/test", "GET")
@@ -1812,10 +1813,28 @@ class TestUnsignedWriteGuard:
         )
         assert "X-Client-Transaction-Id" not in headers
 
-    def test_get_without_transaction_id_is_allowed(self):
+    def test_graphql_get_without_transaction_id_is_refused(self):
+        client = self._client()
+        with pytest.raises(TwitterAPIError) as exc:
+            client._build_headers(
+                "https://x.com/i/api/graphql/qid/HomeTimeline", "GET"
+            )
+        assert "REFUSING unsigned read" in str(exc.value)
+
+    def test_override_env_allows_unsigned_graphql_get(self, monkeypatch):
+        monkeypatch.setenv("TWITTER_ALLOW_UNSIGNED", "1")
         client = self._client()
         headers = client._build_headers(
             "https://x.com/i/api/graphql/qid/HomeTimeline", "GET"
+        )
+        assert "X-Client-Transaction-Id" not in headers
+        assert "Authorization" in headers
+
+    def test_rest_get_without_transaction_id_is_allowed(self):
+        # REST v1.1 endpoints (e.g. trends) do not use the transaction header.
+        client = self._client()
+        headers = client._build_headers(
+            "https://x.com/i/api/1.1/trends/place.json?id=23424856", "GET"
         )
         assert "X-Client-Transaction-Id" not in headers
         assert "Authorization" in headers
@@ -1837,6 +1856,102 @@ class TestUnsignedWriteGuard:
         client._client_transaction = transaction
         with pytest.raises(TwitterAPIError):
             client._build_headers("https://x.com/i/api/graphql/qid/CreateTweet", "POST")
+
+
+# ── Account lockout circuit breaker ──────────────────────────────────────
+
+
+class TestLockoutCircuitBreaker:
+    @pytest.fixture(autouse=True)
+    def _lockout_file(self, tmp_path, monkeypatch):
+        import twitter_cli.client as client_mod
+
+        path = tmp_path / "lockout.json"
+        monkeypatch.setattr(client_mod, "_lockout_path", lambda: str(path))
+        return path
+
+    @staticmethod
+    def _client():
+        client = TwitterClient.__new__(TwitterClient)
+        client._auth_token = "test_token"
+        client._ct0 = "test_ct0"
+        client._cookie_string = None
+        client._client_transaction = MagicMock()
+        client._client_transaction.generate_transaction_id.return_value = "tid-1"
+        client._ct_init_attempted = True
+        client._request_delay = 0
+        client._max_retries = 0
+        client._retry_base_delay = 1.0
+        client._max_count = 200
+        return client
+
+    def test_recorded_lockout_blocks_check(self, _lockout_file):
+        import twitter_cli.client as client_mod
+        from twitter_cli.exceptions import AccountLockedError
+
+        client_mod._record_lockout("test lock")
+        assert _lockout_file.exists()
+        with pytest.raises(AccountLockedError):
+            client_mod._check_lockout()
+
+    def test_expired_lockout_does_not_block(self, _lockout_file):
+        import json as _json
+        import time as _time
+
+        import twitter_cli.client as client_mod
+
+        _lockout_file.write_text(
+            _json.dumps(
+                {"locked_at": _time.time() - 7200, "cooldown_seconds": 3600,
+                 "reason": "old"}
+            ),
+            encoding="utf-8",
+        )
+        client_mod._check_lockout()  # must not raise
+
+    def test_http_403_locked_records_lockout_and_blocks_followups(
+        self, _lockout_file
+    ):
+        import twitter_cli.client as client_mod
+        from twitter_cli.exceptions import AccountLockedError
+
+        response = MagicMock()
+        response.status_code = 403
+        response.text = (
+            '{"errors":[{"message":"This account is temporarily locked. '
+            'Please log in to unlock.","code":326}]}'
+        )
+        session = MagicMock()
+        session.get.return_value = response
+
+        client = self._client()
+        with patch.object(client_mod, "_get_cffi_session", return_value=session):
+            with pytest.raises(AccountLockedError):
+                client._api_get("https://x.com/i/api/graphql/qid/SearchTimeline")
+            assert _lockout_file.exists()
+            # Second call must be refused locally, without any network use.
+            with pytest.raises(AccountLockedError):
+                client._api_get("https://x.com/i/api/graphql/qid/SearchTimeline")
+        assert session.get.call_count == 1
+
+    def test_successful_response_clears_lockout(self, _lockout_file):
+        import twitter_cli.client as client_mod
+
+        _lockout_file.write_text(
+            '{"locked_at": 1, "cooldown_seconds": 1, "reason": "old"}',
+            encoding="utf-8",
+        )
+        response = MagicMock()
+        response.status_code = 200
+        response.text = '{"data": {}}'
+        session = MagicMock()
+        session.get.return_value = response
+
+        client = self._client()
+        with patch.object(client_mod, "_get_cffi_session", return_value=session):
+            result = client._api_get("https://x.com/i/api/graphql/qid/SearchTimeline")
+        assert result == {"data": {}}
+        assert not _lockout_file.exists()
 
 
 class TestTweetDetailFetch:
