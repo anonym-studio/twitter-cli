@@ -30,6 +30,13 @@ class RateLimitError(TwitterError):
     error_code = "rate_limited"
 
 
+class AccountLockedError(TwitterError):
+    """Raised when X reports the account as temporarily locked (code 326),
+    or while a recorded lockout cooldown is still in effect."""
+
+    error_code = "account_locked"
+
+
 class NotFoundError(TwitterError):
     """Raised when a user or tweet is not found."""
 

@@ -286,7 +286,9 @@ Cookie の読み込み後、CLI は軽量な検証を行います。アカウン
 
 **GraphQL とトランザクション関連の高度な環境変数:**
 - `TWITTER_QID_<OPERATION>=<queryId>` — 特定の GraphQL queryId を上書きします（例: `TWITTER_QID_HomeTimeline=...`）
-- `TWITTER_ALLOW_UNSIGNED=1` — 書き込み（`POST`）リクエストで `x-client-transaction-id` が生成できない場合のオプトインなバイパスです（デフォルトは 226 のアンチボットフラグを防ぐためフェイルクローズド）
+- `TWITTER_ALLOW_UNSIGNED=1` — `x-client-transaction-id` が生成できない場合のオプトインなバイパスです（デフォルトは 226 のアンチボットフラグを防ぐため、書き込み（`POST`）と GraphQL 読み取りの両方でフェイルクローズド。REST v1.1 系のエンドポイントは対象外）
+
+- `TWITTER_LOCKOUT_COOLDOWN_SECONDS` — アカウントの一時ロック（エラーコード 326）を検知した際に記録されるロックアウトのクールダウン秒数です（デフォルト 21600 = 6時間）。クールダウン中は API 呼び出しをローカルで拒否し、成功した応答でマーカー（`~/.twitter-cli/lockout.json`）は自動的に消去されます
 
 ## プロキシサポート
 
