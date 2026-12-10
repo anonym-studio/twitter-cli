@@ -19,6 +19,14 @@ Twitter/X 向けのターミナルファーストな CLI。API キーなしで�
 
 本家 twitter-cli や他の Cookie 認証方式のツールでは、日本のトレンド一覧を取得する手段がありませんでした（取得できるのは Explore > News のパーソナライズされた英語ニュース見出しまで）。このフォークはその不足を補うためのものです。実装は `feature/trends` ブランチに入っています。
 
+### 堅牢化の改修（2026-12-10）
+
+自動化用途で安全に使うための改修を main に取り込んでいます。
+
+- **読み取り側のフェイルクローズド**（PR #3）：本家では書き込み（POST）のみだった `x-client-transaction-id` 署名なしリクエストの拒否を、GraphQL の読み取りにも拡張しました。ClientTransaction の初期化に失敗した状態でリクエストを送り続けることを防ぎます。REST v1.1 系のエンドポイントは対象外で、`TWITTER_ALLOW_UNSIGNED=1` で従来動作に戻せます
+- **アカウントロックアウトのサーキットブレーカー**（PR #3）：X から一時ロック（エラーコード 326）の応答を受けたら `~/.twitter-cli/lockout.json` に記録し、クールダウン（`TWITTER_LOCKOUT_COOLDOWN_SECONDS`、デフォルト 6 時間）の間は API 呼び出しをローカルで拒否します。ロック中のアカウントでリトライを重ねることを防ぎ、成功した応答でマーカーは自動的に消去されます。専用の例外 `AccountLockedError`（`error_code: account_locked`）で呼び出し側が判別できます
+- **ペルソナ一致**（PR #4）：生成されるヘッダがホスト OS や最新の偽装ターゲットではなく、Cookie を発行したブラウザに揃うようにしました。`TWITTER_USER_AGENT`（UA をそのまま使用し、sec-ch-ua と偽装ターゲットもそれに合わせて選択）、`TWITTER_IMPERSONATE`（偽装ターゲットの明示指定）、`TWITTER_ACCEPT_LANGUAGE`（言語ヘッダの指定）が使えます。ペルソナの実値はリポジトリに含めず、環境変数で供給します
+
 ## その他のツール
 
 - [xiaohongshu-cli](https://github.com/jackwener/xiaohongshu-cli) — Xiaohongshu（小红书）のノートとアカウントワークフロー向け CLI
