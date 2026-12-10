@@ -27,6 +27,7 @@ from .constants import (
     SEC_CH_UA_BITNESS,
     SEC_CH_UA_MOBILE,
     SEC_CH_UA_MODEL,
+    _chrome_major_from_ua,
     get_accept_language,
     get_sec_ch_ua_arch,
     get_sec_ch_ua,
@@ -107,6 +108,55 @@ _TREND_LOCATION_ALIASES = {
 # ── Session management ───────────────────────────────────────────────────
 
 
+def _target_major(target):
+    # type: (str) -> int
+    """Chrome major version of an impersonation target (0 when unknown)."""
+    match = re.match(r"chrome(\d+)", target or "")
+    return int(match.group(1)) if match else 0
+
+
+def _pick_chrome_target(available, desired_major=0):
+    # type: (set, int) -> str
+    """Pick an impersonation target from the available set.
+
+    With a desired major (persona UA or TWITTER_IMPERSONATE), prefer an
+    exact-major target, then the highest lower major, so the TLS
+    fingerprint stays as close as possible to the persona browser.
+    Without one, keep the historical preference order.
+    """
+    chrome_targets = [v for v in available if v.startswith("chrome")]
+    if desired_major:
+        exact = [t for t in chrome_targets if _target_major(t) == desired_major]
+        if exact:
+            # Prefer letter-suffixed variants (e.g. chrome133a), matching
+            # the historical preference for 133.
+            exact.sort(key=lambda t: (t[-1].isalpha(), t), reverse=True)
+            return exact[0]
+        lower = [t for t in chrome_targets if 0 < _target_major(t) < desired_major]
+        if lower:
+            lower.sort(key=lambda t: (_target_major(t), t[-1].isalpha()), reverse=True)
+            return lower[0]
+    for target in ("chrome136", "chrome133a", "chrome133", "chrome131", "chrome130"):
+        if target in available:
+            return target
+    numeric = sorted(
+        [v for v in chrome_targets if v.replace("chrome", "").isdigit()],
+        key=lambda x: int(x.replace("chrome", "")),
+        reverse=True,
+    )
+    return numeric[0] if numeric else "chrome131"
+
+
+def _desired_chrome_major():
+    # type: () -> int
+    """Desired Chrome major from TWITTER_IMPERSONATE or the persona UA."""
+    pin = os.environ.get("TWITTER_IMPERSONATE", "").strip()
+    if pin:
+        return _target_major(pin) or (int(pin) if pin.isdigit() else 0)
+    ua_major = _chrome_major_from_ua(os.environ.get("TWITTER_USER_AGENT", ""))
+    return int(ua_major) if ua_major else 0
+
+
 def _best_chrome_target():
     # type: () -> str
     """Detect the best available Chrome impersonation target at runtime.
@@ -121,18 +171,7 @@ def _best_chrome_target():
         # curl_cffi not installed or BrowserType not available
         logger.debug("curl_cffi.BrowserType not available, using fallback targets")
         available = set()
-
-    # Preference order: modern Chrome versions first, then older fallbacks
-    for target in ("chrome136", "chrome133a", "chrome133", "chrome131", "chrome130"):
-        if target in available:
-            return target
-    # Fallback: pick highest chrome* with a pure numeric suffix
-    chrome_targets = sorted(
-        [v for v in available if v.startswith("chrome") and v.replace("chrome", "").isdigit()],
-        key=lambda x: int(x.replace("chrome", "")),
-        reverse=True,
-    )
-    return chrome_targets[0] if chrome_targets else "chrome131"
+    return _pick_chrome_target(available, _desired_chrome_major())
 
 
 def _get_cffi_session():
